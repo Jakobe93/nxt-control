@@ -222,8 +222,8 @@ local function readManifest()
             local pats = patterns(p)
             local find = io.popen('find "' .. base .. '" -type f 2>/dev/null')
             local names = {}
-            for line in find:lines() do
-                line = line:gsub('^%./', '')
+            for raw in find:lines() do
+                local line = raw:gsub('^%./', '')
                 for _, pat in ipairs(pats) do if line:match(pat) then names[#names + 1] = line; break end end
             end
             find:close(); table.sort(names)

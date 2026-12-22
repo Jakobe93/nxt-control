@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """nxt_check - shared checks for nxt- FiveM resources.
 
-    nxt_check.py lua                  syntax-check every tracked .lua file
+    nxt_check.py all [--base REF]     every check below, the page render, the perf counts and the repo's own tests
+    nxt_check.py lua                  syntax-check every tracked .lua file, and the Lua 5.5 loop rule
     nxt_check.py contracts            write contracts.json for this resource
     nxt_check.py contracts --check    fail if contracts.json is out of date
     nxt_check.py docs [--base REF]    check that docs follow the change (pull requests)
@@ -10,6 +11,9 @@
 
 Python 3 standard library only. The Lua check also needs a stock Lua 5.4
 interpreter on PATH (lua5.4 or lua), or one named by the NXT_LUA variable.
+
+`all` runs the commands in .github/nxt-tests, one per line (# starts a comment).
+A resource writes its own test commands there; nxt-md never touches that file.
 
 The canonical copy lives in Jakobe93/nxt-md under tools/. Resources carry a
 vendored copy in .github/nxt/ - change it in nxt-md and re-sync, never in a
@@ -145,6 +149,45 @@ def to_stock_lua(src):
     return "".join(out)
 
 
+_LUA_WORD = re.compile(r"[A-Za-z_]\w*")
+
+
+def const_loops(src):
+    """to_stock_lua, with the first variable of every `for` loop made constant.
+
+    GTA V Enhanced runs Lua 5.5, where that variable is read-only and assigning to it
+    stops the whole file from loading. Declaring it again as `<const>` right after the
+    loop's `do` makes Lua 5.4 refuse the same assignment, with scopes and shadowing
+    judged by Lua itself."""
+    out, blocks = [], []
+    for kind, text in scan(to_stock_lua(src)):
+        if kind != "code":
+            out.append(text)
+            continue
+        last = 0
+        for m in _LUA_WORD.finditer(text):
+            word = m.group()
+            if blocks and blocks[-1] == "for":          # the word after `for` is its variable
+                blocks[-1] = ("for", word)
+            elif word in ("for", "while"):
+                blocks.append(word)
+            elif word == "do":
+                top = blocks[-1] if blocks else None
+                if isinstance(top, tuple):
+                    out.append(text[last:m.end()] + " local %s <const> = %s; " % (top[1], top[1]))
+                    last = m.end()
+                if top == "while" or isinstance(top, tuple):
+                    blocks[-1] = "block"
+                else:
+                    blocks.append("block")
+            elif word in ("function", "if", "repeat"):
+                blocks.append("block")
+            elif word in ("end", "until") and blocks:
+                blocks.pop()
+        out.append(text[last:])
+    return "".join(out)
+
+
 def code_only(src):
     """Source with comments blanked out; strings are kept."""
     return "".join(" " if k == "comment" else t for k, t in scan(src))
@@ -156,7 +199,7 @@ def code_only(src):
 LUA_DRIVER = r"""
 local bad = 0
 for line in io.lines(arg[1]) do
-  local orig, tmp = line:match('^(.-)\t(.*)$')
+  local orig, tmp, loops = line:match('^(.-)\t(.-)\t(.*)$')
   local fh = assert(io.open(tmp, 'rb')); local src = fh:read('a'); fh:close()
   local ok, err = load(src, '@' .. orig, 't')
   if not ok then
@@ -167,6 +210,15 @@ for line in io.lines(arg[1]) do
       local ln, msg = err:match(':(%d+): (.*)$')
       print(string.format('::error file=%s,line=%s::%s', orig, ln or 1, msg or err))
       print(err)
+    end
+  else
+    fh = assert(io.open(loops, 'rb')); src = fh:read('a'); fh:close()
+    local _, err2 = load(src, '@' .. orig, 't')
+    local ln, var = (err2 or ''):match(":(%d+): attempt to assign to const variable '(.-)'")
+    if ln then
+      bad = bad + 1
+      print(string.format("::error file=%s,line=%s::lua: '%s' is the first variable of a for loop, which is "
+        .. "read-only in Lua 5.5 (GTA V Enhanced): this file would not load. Copy it to a new local.", orig, ln, var))
     end
   end
 end
@@ -194,9 +246,12 @@ def cmd_lua(root):
         rows = []
         for idx, rel in enumerate(files):
             dst = os.path.join(tmp, "%d.lua" % idx)
+            src = read(os.path.join(root, rel))
             with open(dst, "w", encoding="utf-8") as fh:
-                fh.write(to_stock_lua(read(os.path.join(root, rel))))
-            rows.append(rel + "\t" + dst)
+                fh.write(to_stock_lua(src))
+            with open(dst + ".loops", "w", encoding="utf-8") as fh:
+                fh.write(const_loops(src))
+            rows.append(rel + "\t" + dst + "\t" + dst + ".loops")
         listing = os.path.join(tmp, "files.txt")
         driver = os.path.join(tmp, "driver.lua")
         with open(listing, "w", encoding="utf-8") as fh:
@@ -204,7 +259,7 @@ def cmd_lua(root):
         with open(driver, "w", encoding="utf-8") as fh:
             fh.write(LUA_DRIVER)
         rc = subprocess.run([lua, driver, listing]).returncode
-    print("lua: %d files checked, %s" % (len(files), "all parse" if rc == 0 else "syntax errors found"))
+    print("lua: %d files checked, %s" % (len(files), "all load" if rc == 0 else "errors found"))
     return rc
 
 
@@ -685,11 +740,66 @@ def cmd_required(root):
     return 1 if errors else 0
 
 
+TESTS_FILE = ".github/nxt-tests"
+
+
+def cmd_all(root, argv):
+    """Every check a merge needs, in one run. Goes on after a failure, so one run shows them all."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    failed, skipped = [], []
+
+    def step(name, rc):
+        if rc:
+            failed.append(name)
+
+    def run(name, cmd):
+        print("$ " + (cmd if isinstance(cmd, str) else " ".join(cmd)), flush=True)
+        step(name, subprocess.run(cmd, cwd=root, shell=isinstance(cmd, str), env=env).returncode)
+
+    env = dict(os.environ)
+    if shutil.which("npm"):                      # playwright is usually installed globally
+        top = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True).stdout.strip()
+        env["NODE_PATH"] = os.pathsep.join(x for x in (env.get("NODE_PATH"), top) if x)
+
+    step("lua", cmd_lua(root))
+    step("contracts", cmd_contracts(root, True))
+    step("required", cmd_required(root))
+    step("eol", cmd_eol(root, argv))
+    step("docs", cmd_docs(root, argv))
+    if os.path.isfile(os.path.join(root, ".github", "nxt-perf.lua")):
+        run("perf", [find_lua(), os.path.join(here, "perf.lua"), "check"])
+
+    manifest = os.path.join(root, "fxmanifest.lua")
+    if os.path.isfile(manifest) and re.search(r"^\s*(ui_page|loadscreen)\b", code_only(read(manifest)), re.M):
+        node = shutil.which("node")
+        if node and subprocess.run([node, "-e", "require('playwright')"], env=env, capture_output=True).returncode == 0:
+            with tempfile.TemporaryDirectory() as tmp:
+                run("render", [node, os.path.join(here, "render_check.cjs"), os.path.join(tmp, "render.png")])
+        else:
+            skipped.append("render (playwright is not installed)")
+
+    tests = os.path.join(root, *TESTS_FILE.split("/"))
+    if os.path.isfile(tests):
+        for line in read(tests).splitlines():
+            if line.strip() and not line.lstrip().startswith("#"):
+                run("test: " + line.strip(), line.strip())
+    elif any(re.match(r"tests?/", f) for f in tracked(root, "")):
+        skipped.append("the repo's own tests (list their commands in %s)" % TESTS_FILE)
+
+    print("")
+    for s in skipped:
+        print("all: NOT RUN: " + s)
+    print("all: " + ("FAILED: " + ", ".join(failed) if failed else "every check that ran passed"))
+    return 1 if failed else 0
+
+
 def main(argv):
-    if len(argv) < 2 or argv[1] not in ("lua", "contracts", "docs", "required", "eol"):
+    if len(argv) < 2 or argv[1] not in ("all", "lua", "contracts", "docs", "required", "eol"):
         print(__doc__)
         return 2
     root = os.getcwd()
+    if argv[1] == "all":
+        return cmd_all(root, argv[2:])
     if argv[1] == "lua":
         return cmd_lua(root)
     if argv[1] == "docs":

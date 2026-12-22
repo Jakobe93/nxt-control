@@ -5,7 +5,7 @@
      TODO, then delete these comment lines. `nxt checks` fails while the
      marker above is still here. -->
 
-The admin menu.
+Empty and unused. The admin menu it was made for is nxt-admin; this repo can be deleted or reused.
 
 **Version TODO**
 
